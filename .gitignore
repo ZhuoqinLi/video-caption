@@ -1,0 +1,9 @@
+.venv/
+assets/
+results/
+__pycache__/
+*.so
+*.dylib
+*.pyc
+.DS_Store
+.smoke-*/
