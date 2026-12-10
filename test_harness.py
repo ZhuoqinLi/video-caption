@@ -655,6 +655,20 @@ class HarnessTests(unittest.TestCase):
             self.assertGreater(count_after_first, 0)
             self.assertTrue((runner.output / 'stage3-batches.json').exists())
 
+    def test_icml_6h_profile_covers_all_stages_with_bounded_turns(self):
+        args = SimpleNamespace(dry_run=False, profile='icml-6h', gpus='0,1,2,3,4,5,6,7',
+                               models='huginn-t32,huginn-t64,raven-t32,ouro-t4,ouro-t8,ouro-thinking-t4,ouro-thinking-t8')
+        tasks = {stage: stage_tasks(args, stage) for stage in range(1, 6)}
+        plan = campaign_plan(args, tasks)
+        self.assertEqual(plan['profile'], 'icml-6h')
+        for stage in range(1, 6):
+            self.assertGreater(plan['stages'][stage]['gpu_groups'], 0)
+        self.assertLess(plan['quality_generation_turns'], 25000)
+        self.assertTrue(any(row['dataset'] == 'ruler' and row['turns_per_method'] == 260 for row in plan['quality_panels']))
+        self.assertTrue(any(row['dataset'] == 'longbench' and row['turns_per_method'] == 210 for row in plan['quality_panels']))
+        self.assertTrue(any(row['dataset'] == 'gsm8k' and row['turns_per_method'] == 1319 for row in plan['quality_panels']))
+        self.assertTrue(any(row['dataset'] == 'math500' and row['turns_per_method'] == 500 for row in plan['quality_panels']))
+
 
 if __name__ == '__main__':
     unittest.main()

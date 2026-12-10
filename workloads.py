@@ -20,6 +20,7 @@ LONGBENCH = ('narrativeqa', 'qasper', 'multifieldqa_en', 'multifieldqa_zh', 'hot
 LONGBENCH_NO_CHAT = {'trec', 'triviaqa', 'samsum', 'lsht', 'lcc', 'repobench-p'}
 QUALITY_SHARDS = 8
 INDEX_SHARDS = {'gsm8k': 8, 'gsm8k-b1': 8, 'math500': 8, 'bbh': 8, 'spider': 8}
+ICML6H_PER_TASK = {'ruler': 20, 'longbench': 10}
 FIXTURE = 'A basket contains 12 apples. After adding 7 apples, there are 19 apples. The answer is 19.'
 
 
@@ -176,7 +177,7 @@ def ruler_output_caps(assets):
     return {name: tasks[settings[name]['task']]['tokens_to_generate'] for name in RULER}
 
 
-def quality(name, path, revision, assets, context, dry=False, shard=()):
+def quality(name, path, revision, assets, context, dry=False, shard=(), *, profile='full'):
     tok = tokenizer(path, revision)
     tasks = []
     if dry:
@@ -217,22 +218,27 @@ def quality(name, path, revision, assets, context, dry=False, shard=()):
         root = Path(assets) / 'LongBench/LongBench'
         templates = json.loads((root / 'config/dataset2prompt.json').read_text())
         output_caps = json.loads((root / 'config/dataset2maxlen.json').read_text())
+        per_task = ICML6H_PER_TASK['longbench'] if profile == 'icml-6h' else None
         count = 0
         for task in shard or LONGBENCH:
             records = read_jsonl(root / 'data' / f'{task}.jsonl')
+            if per_task is not None:
+                records = records[:per_task]
             count += len(records)
             for index, row in enumerate(records):
                 tasks.append((f'{task}/{index}', [user(templates[task].format(**row))],
                               {'answers': row['answers'], 'task': task, 'all_classes': row.get('all_classes'),
                                'max_new_tokens': output_caps[task]}))
-        if not shard and count != 4750:
-            raise ValueError(f'Expected all 4750 LongBench v1 records, got {count}')
+        expected_total = len(LONGBENCH) * per_task if per_task is not None else 4750
+        if not shard and count != expected_total:
+            raise ValueError(f'Expected all {expected_total} LongBench v1 records, got {count}')
     elif name == 'ruler':
         output_caps = ruler_output_caps(assets)
+        per_task = ICML6H_PER_TASK['ruler'] if profile == 'icml-6h' else 500
         for task in shard or RULER:
-            data = ruler_task(path, revision, assets, context, task)
-            if len(data) != 500:
-                raise ValueError(f'RULER {task}: expected all 500 examples')
+            data = ruler_task(path, revision, assets, context, task, num_samples=per_task)
+            if len(data) != per_task:
+                raise ValueError(f'RULER {task}: expected all {per_task} examples')
             for index, row in enumerate(data):
                 tasks.append((f'{task}/{index}', [user(row['input'])], {'answers': row['outputs'], 'task': task,
                                                                      'max_new_tokens': output_caps[task]}))
@@ -253,7 +259,7 @@ def quality(name, path, revision, assets, context, dry=False, shard=()):
     return result
 
 
-def ruler_task(path, revision, assets, context, task):
+def ruler_task(path, revision, assets, context, task, num_samples=500):
     from fcntl import LOCK_EX, flock
     from hashlib import blake2b
 
@@ -265,7 +271,7 @@ def ruler_task(path, revision, assets, context, task):
     with (target / f'{task}.lock').open('w') as lock:
         flock(lock, LOCK_EX)
         rows = read_jsonl(data) if data.is_file() else []
-        if len(rows) != 500:
+        if len(rows) < num_samples:
             candidate = Path(path).expanduser()
             if candidate.exists():
                 token_path = str(candidate.resolve())
@@ -276,7 +282,7 @@ def ruler_task(path, revision, assets, context, task):
             scripts = root / 'RULER/scripts'
             subprocess.run([sys.executable, 'data/prepare.py', '--save_dir', str(target), '--benchmark', 'synthetic',
                             '--task', task, '--tokenizer_path', token_path, '--tokenizer_type', 'hf',
-                            '--max_seq_length', str(context), '--model_template_type', 'base', '--num_samples', '500'],
+                            '--max_seq_length', str(context), '--model_template_type', 'base', '--num_samples', str(num_samples)],
                            cwd=scripts, check=True, env=dict(os.environ, TOKENIZERS_PARALLELISM='false'))
             rows = read_jsonl(data)
-        return rows
+        return rows[:num_samples]

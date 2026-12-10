@@ -17,7 +17,7 @@ from time import perf_counter
 
 from dispatch import archive_telemetry, dispatch, gpu_telemetry, save_json
 from models_config import DEEP, METHODS, MODELS, OURO, asset_arguments, model_paths, model_revision
-from workloads import COUNTS, PERFORMANCE_ONLY, RULER, quality, quality_shards, read_jsonl, reference_requests, render, ruler_task, synthetic, tokenizer, user, warm_tokenizer_import
+from workloads import COUNTS, ICML6H_PER_TASK, LONGBENCH, PERFORMANCE_ONLY, RULER, quality, quality_shards, read_jsonl, reference_requests, render, ruler_task, synthetic, tokenizer, user, warm_tokenizer_import
 
 
 ROOT = Path(__file__).resolve().parent
@@ -55,19 +55,27 @@ def quality_group(model, dataset, context, sampler, shard):
     return suite, f'{suite}-{suffix}' if suffix else suite
 
 
-def quality_methods(model, dataset, sampler):
+def quality_methods(model, dataset, sampler, profile='full'):
     if model not in DEEP or dataset not in QUALITY_ANCHORS:
+        return FP
+    if profile == 'icml-6h' and model != 'huginn-t32':
         return FP
     return (*FP, 'narrow1', *(('mid2',) if dataset in ('gsm8k', 'math500') else ()),
             *(('native-ar',) if sampler == 'G' else ()))
 
 
-def quality_count(dataset, dry=False):
-    return 2 if dry else COUNTS.get(dataset, 500 * len(RULER) if dataset == 'ruler' else 4750)
+def quality_count(dataset, dry=False, profile='full'):
+    if dry:
+        return 2
+    if dataset == 'ruler':
+        return (ICML6H_PER_TASK['ruler'] if profile == 'icml-6h' else 500) * len(RULER)
+    if dataset == 'longbench':
+        return ICML6H_PER_TASK['longbench'] * len(LONGBENCH) if profile == 'icml-6h' else 4750
+    return COUNTS[dataset]
 
 
-def quality_turns(dataset, dry=False):
-    return (4 if dry else 560) if dataset == 'specbench' else quality_count(dataset, dry)
+def quality_turns(dataset, dry=False, profile='full'):
+    return (4 if dry else 560) if dataset == 'specbench' else quality_count(dataset, dry, profile=profile)
 
 
 def scale_registry(stage, model, context, tokens, sampler, source='math500', *, dry=False):
@@ -93,8 +101,8 @@ def scaling_curve(stage, context, tokens, sampler, source, dry):
         sampler == 'S07' and context in (4096, 8192, 16384) and tokens == 384)))
 
 
-def scale_repeats(stage, context, tokens, sampler, source, dry):
-    if dry:
+def scale_repeats(stage, context, tokens, sampler, source, dry, profile='full'):
+    if dry or profile == 'icml-6h':
         return 1
     if source == 'gsm8k':
         return 4
@@ -500,7 +508,8 @@ class Runner:
             self.emit(self.summary, dict(stage=stage, group=group, model=model, gpu_uuid=gpu['uuid'], metric='max_b_dry_lower_bound' if self.args.dry_run else 'max_b',
                                          method=method, value=maximum, notes=f'best_tested_decode_batch={fastest}'))
 
-        repeats = scale_repeats(stage, context, tokens, sampler, source, self.args.dry_run)
+        repeats = scale_repeats(stage, context, tokens, sampler, source, self.args.dry_run,
+                                getattr(self.args, 'profile', 'full'))
         pairs = defaultdict(list)
         for base, method, protocol in replay_protocols(stage, context, tokens, sampler, source, methods, self.args.dry_run):
             if base in result and method in result:
@@ -572,8 +581,12 @@ class Runner:
         rate = 4. if self.args.dry_run else .25
         initial_rate = rate
 
+        profile = getattr(self.args, 'profile', 'full')
+        online_window = 45. if profile == 'icml-6h' else ONLINE_WINDOW
+        expected_arrivals = 6 if profile == 'icml-6h' else ONLINE_EXPECTED_ARRIVALS
+
         def trial(method, cap, rate, seed=SEED):
-            window = None if self.args.dry_run else max(ONLINE_WINDOW, ONLINE_EXPECTED_ARRIVALS / rate)
+            window = None if self.args.dry_run else max(online_window, expected_arrivals / rate)
             arrivals = poisson(8, rate, seed) if self.args.dry_run else poisson_window(window, rate, seed)
             entries = []
             for index, when in enumerate(arrivals):
@@ -786,13 +799,7 @@ class Runner:
                 if not maximum:
                     self.stage3_cached_batch(cache_key, 0)
                     return 0
-                usable = min(maximum, len(entries))
-                if usable not in good:
-                    good[usable] = probe(usable)
-                eligible = {batch: row for batch, row in good.items() if batch <= usable and row['status'] == 'OK'}
-                clean = {batch: row for batch, row in eligible.items() if row['competition'] == 'CLEAN'}
-                best = max(clean or eligible, key=lambda batch: (eligible[batch]['decode_tok_s'], -batch))
-                selected = max(1, (best * 3) // 4) if best > 1 else best
+                selected = max(1, (maximum * 3) // 4) if maximum > 1 else maximum
                 self.stage3_cached_batch(cache_key, selected)
                 return min(selected, len(entries)) if limit_to_requests else selected
 
@@ -809,6 +816,8 @@ class Runner:
             if not clean:
                 return ()
             typical = max(clean, key=lambda batch: clean[batch]['decode_tok_s'])
+            if getattr(self.args, 'profile', 'full') == 'icml-6h':
+                return tuple(sorted({1, max(1, typical // 2), typical, maximum}))
             geometric = {1 << power for power in range(maximum.bit_length())}
             small_batches = set(range(1, min(4, maximum) + 1))
             return tuple(sorted({maximum, typical, max(1, typical // 2)} | geometric | small_batches))
@@ -822,7 +831,8 @@ class Runner:
         checkpoint = self.output / 'quality-shards' / f'{group}.json'
         if checkpoint.exists():
             return json.loads(checkpoint.read_text())
-        entries = quality(dataset, path, revision, self.args.asset_dir, context, self.args.dry_run, shard)
+        profile = getattr(self.args, 'profile', 'full')
+        entries = quality(dataset, path, revision, self.args.asset_dir, context, self.args.dry_run, shard, profile=profile)
         tokens = 4 if self.args.dry_run else {'gsm8k': 512, 'math500': 4096, 'humaneval': 1024,
                                                'mbpp': 1024, 'specbench': 1024, 'bbh': 1024, 'spider': 1024,
                                                'ruler': 128, 'longbench': 512}[dataset]
@@ -832,7 +842,7 @@ class Runner:
         prompt_hashes = {entry['id']: digest(entry['token_ids']) for entry in entries}
         expected = prompt_hashes.keys()
         measured, blocked = {}, {}
-        for method in quality_methods(model, dataset, sampler):
+        for method in quality_methods(model, dataset, sampler, profile=profile):
             batch = 1 if sampler == 'T1P07' else self.capacity(gpu, 3, group, model, method, tokens, sampler, entries)
             used_batch = batch or 1
             result = self.generate_suite(gpu, group, model, method, used_batch, sampler, tokens, entries)
@@ -915,21 +925,22 @@ class Runner:
     def summarize_quality(self, shards):
         from scoring import paired
 
+        profile = getattr(self.args, 'profile', 'full')
         group = shards[0]['suite']
         dataset, model = shards[0]['dataset'], shards[0]['model']
-        wanted = quality_count(dataset, self.args.dry_run)
+        wanted = quality_count(dataset, self.args.dry_run, profile=profile)
         ids = complete_suite(shard['ids'] for shard in shards)
         if len(ids) != wanted:
             raise ValueError(f'{group}: coverage {len(ids)}/{wanted}; no full-suite result')
         uuids = {shard['uuid'] for shard in shards}
         uuid = next(iter(uuids)) if len(uuids) == 1 else 'multi-uuid-shards'
         scores_by_method = {}
-        for method in quality_methods(model, dataset, shards[0]['sampler']):
+        for method in quality_methods(model, dataset, shards[0]['sampler'], profile=profile):
             arms = [shard['arms'][method] for shard in shards if method in shard['arms']]
             blocked = [shard['blocked'][method] for shard in shards if method in shard.get('blocked', {})]
             runs = [row for arm in arms for row in arm['runs']]
             requests = sum(row['requests'] for row in runs)
-            expected_turns = quality_turns(dataset, self.args.dry_run)
+            expected_turns = quality_turns(dataset, self.args.dry_run, profile=profile)
             if blocked:
                 status = 'B1_OOM' if all(row['competition'] == 'CLEAN' for row in blocked) else 'UNVERIFIED_B1_OOM'
                 self.emit(self.summary, dict(stage=3, group=group, model=model, gpu_uuid=uuid,
@@ -1101,6 +1112,52 @@ def stage_tasks(args, stage):
     models = set(args.models.split(','))
     deep = [model for model in DEEP if model in models]
     ouro = [model for model in OURO if model in models]
+    profile = getattr(args, 'profile', 'full')
+    if profile == 'icml-6h' and not args.dry_run:
+        if stage == 1:
+            tasks = []
+            if 'huginn-t32' in deep:
+                tasks.extend(('huginn-t32', size, 384, 'S07') for size in (1024, 4096, 8192, 16384, 32768))
+                tasks.extend((('huginn-t32', 4096, 384, 'G'), ('huginn-t32', 4096, 384, 'T1'),
+                              ('huginn-t32', 8192, 384, 'G')))
+            for model in ('huginn-t64', 'raven-t32'):
+                if model in deep:
+                    tasks.extend((model, size, 384, 'S07') for size in (4096, 8192, 16384))
+            return tasks
+        if stage == 2:
+            tasks = []
+            if 'huginn-t32' in deep:
+                tasks.extend((('huginn-t32', 'S07', 'short'), ('huginn-t32', 'S07', 'long-mix')))
+            if 'raven-t32' in deep:
+                tasks.append(('raven-t32', 'S07', 'long-mix'))
+            return tasks
+        if stage == 3:
+            tasks = []
+            if 'huginn-t32' in deep:
+                tasks.extend((
+                    ('huginn-t32', 'gsm8k', 4096, 'S07'),
+                    ('huginn-t32', 'math500', 4096, 'S07'),
+                    ('huginn-t32', 'humaneval', 4096, 'S07'),
+                    ('huginn-t32', 'humaneval', 4096, 'G'),
+                    ('huginn-t32', 'mbpp', 4096, 'S07'),
+                    ('huginn-t32', 'ruler', 4096, 'S07'),
+                    ('huginn-t32', 'ruler', 8192, 'S07'),
+                    ('huginn-t32', 'ruler', 16384, 'S07'),
+                    ('huginn-t32', 'longbench', 4096, 'S07'),
+                    ('huginn-t32', 'longbench', 8192, 'S07'),
+                ))
+            for model in ('huginn-t64', 'raven-t32'):
+                if model in deep:
+                    tasks.extend(((model, 'humaneval', 4096, 'S07'), (model, 'ruler', 8192, 'S07')))
+            if 'ouro-thinking-t8' in ouro:
+                tasks.append(('ouro-thinking-t8', 'math500', 4096, 'S07'))
+            return tasks
+        if stage == 4:
+            return [(model, size, tokens, 'S07') for model in ouro
+                    for size, tokens in ((512, 2048), (4096, 128), (8192, 128))]
+        return [(model, context) for model, context in (
+            ('huginn-t32', 8192), ('huginn-t32', 16384), ('huginn-t64', 8192), ('raven-t32', 8192)
+        ) if model in deep]
     if stage == 1:
         sizes = (96,) if args.dry_run else (1024, 4096, 8192, 16384, 32768)
         lengths = (4,) if args.dry_run else (128, 384)
@@ -1150,6 +1207,7 @@ def work_estimate(stage, item):
 
 
 def campaign_plan(args, tasks):
+    profile = getattr(args, 'profile', 'full')
     quality_panels = []
     capacity_panels = []
     replay_panels = []
@@ -1167,7 +1225,8 @@ def campaign_plan(args, tasks):
                 _, context, tokens, sampler, *sources = item
                 protocols = replay_protocols(stage, context, tokens, sampler,
                                              sources[0] if sources else 'math500', methods, args.dry_run)
-                repeats = scale_repeats(stage, context, tokens, sampler, sources[0] if sources else 'math500', args.dry_run)
+                repeats = scale_repeats(stage, context, tokens, sampler,
+                                        sources[0] if sources else 'math500', args.dry_run, profile=profile)
                 replay_panels.append(dict(stage=stage, group=group, protocols=list(protocols), repeats=repeats))
         if stage == 2:
             for model, sampler, workload in entries:
@@ -1181,13 +1240,13 @@ def campaign_plan(args, tasks):
         stages[stage]['gpu_groups'] = 0
         for model, dataset, context, sampler in entries:
             shards = len(quality_shards(dataset, args.dry_run))
-            methods = quality_methods(model, dataset, sampler)
+            methods = quality_methods(model, dataset, sampler, profile=profile)
             stages[stage]['gpu_groups'] += shards
             quality_panels.append(dict(group=f'{model}-{dataset}-{context}-{sampler}', model=model,
                                        dataset=dataset, context=context, sampler=sampler, shards=shards,
-                                       methods=methods, turns_per_method=quality_turns(dataset, args.dry_run),
+                                       methods=methods, turns_per_method=quality_turns(dataset, args.dry_run, profile=profile),
                                        scored=dataset not in PERFORMANCE_ONLY))
-    return dict(dry_run=args.dry_run, gpus=args.gpus.split(','), stages=stages, parity_models=parity_models,
+    return dict(dry_run=args.dry_run, profile=profile, gpus=args.gpus.split(','), stages=stages, parity_models=parity_models,
                 quality_panels=quality_panels,
                 capacity_panels=capacity_panels, replay_panels=replay_panels, online_panels=online_panels,
                 counter_panels=counter_panels,
@@ -1196,9 +1255,11 @@ def campaign_plan(args, tasks):
 
 def prepare_ruler_shards(runner, groups, executor):
     work, dependencies = {}, {}
+    profile = getattr(runner.args, 'profile', 'full')
+    per_task = ICML6H_PER_TASK['ruler'] if profile == 'icml-6h' else 500
 
     def prepare(*key):
-        ruler_task(*key)
+        ruler_task(*key, num_samples=per_task)
 
     for stage, item, _ in groups:
         if stage != 3 or item[1] != 'ruler':
@@ -1222,6 +1283,7 @@ def main():
     parser.add_argument('--gpus', default='0,1,2,3,4,5,6,7')
     parser.add_argument('--stages', default='1,2,3,4,5')
     parser.add_argument('--models', default=','.join(MODELS))
+    parser.add_argument('--profile', choices=('full', 'icml-6h'), default='full')
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--plan', action='store_true', help='Print the workload matrix without accessing GPUs or weights')
     parser.add_argument('--results')
