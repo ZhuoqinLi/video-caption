@@ -623,5 +623,38 @@ class HarnessTests(unittest.TestCase):
                 self.assertIn(f'--- S{stage} ---', text)
 
 
+    def test_row_attention_uses_int64_indexing(self):
+        source = Path('engine/ouro_rows.py').read_text()
+        self.assertIn('row = tl.program_id(0).to(tl.int64)', source)
+        self.assertIn('cell = tl.load(QuerySlot + row * 16 + query_index).to(tl.int64)', source)
+        self.assertIn('slot = tl.load(KeySlot + offset, index < count, 0).to(tl.int64)', source)
+
+    def test_stage3_capacity_caches_across_shards_with_short_probe_and_headroom(self):
+        runner = object.__new__(Runner)
+        runner.args = SimpleNamespace(dry_run=False)
+        runner.stage3_lock = Lock()
+        runner.stage3_batches = {}
+        runner.stage3_locks = {}
+        runner.tape = lambda model, context, tokens, count, **kwargs: [{'id': f'p/{i}', 'token_ids': [1] * context} for i in range(count)]
+        probed = []
+
+        def launch(gpu, stage, group, model, method, batch, sampler, tokens, entries, **kwargs):
+            probed.append((tokens, kwargs.get('budget_tokens'), batch))
+            return dict(status='OK' if batch <= 16 else 'OOM', competition='CLEAN', decode_tok_s=float(batch))
+
+        runner.launch = launch
+        entries = [{'id': f'q/{i}', 'token_ids': [1] * 1000} for i in range(60)]
+        with TemporaryDirectory() as directory:
+            runner.output = Path(directory)
+            first = runner.capacity({'uuid': 'gpu-0', 'mib': '81920'}, 3, 'shard-0', 'huginn-t64', 'fused', 4096, 'S07', entries)
+            second = runner.capacity({'uuid': 'gpu-1', 'mib': '81920'}, 3, 'shard-1', 'huginn-t64', 'fused', 4096, 'S07', entries)
+            self.assertEqual(first, 12)
+            self.assertEqual(second, 12)
+            self.assertTrue(all(tok == 8 and budget == 4096 for tok, budget, _ in probed))
+            count_after_first = len(probed)
+            self.assertGreater(count_after_first, 0)
+            self.assertTrue((runner.output / 'stage3-batches.json').exists())
+
+
 if __name__ == '__main__':
     unittest.main()

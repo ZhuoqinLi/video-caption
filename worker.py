@@ -180,7 +180,7 @@ def run(job, output):
                                                 trust_remote_code=True, dtype=torch.bfloat16,
                                                 device_map={'': 'cuda:0'}, attn_implementation='sdpa').eval()
     model_load_s = perf_counter() - load_start
-    length = max(len(entry['token_ids']) for entry in entries) + job['tokens']
+    length = max(len(entry['token_ids']) for entry in entries) + job.get('budget_tokens', job['tokens'])
     extend_rope(model, length, spec.family)
     engine, mode, stride = build_engine(model, spec, job['method'], entries, length, job['batch'], job['seed'])
     capture_unfused = job.get('ncu') and job['method'] == 'unfused'

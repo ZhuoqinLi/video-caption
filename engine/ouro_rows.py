@@ -10,12 +10,12 @@ from planefuse_rows import PromptProtectedPlanes, recurrent_rows
 def row_attention(Query, Key, Value, QuerySlot, KeySlot, Bounds, Counts, Output,
                   history_stride, HEADS: tl.constexpr, HEAD_DIM: tl.constexpr, BLOCK_DIM: tl.constexpr,
                   KV_HEADS: tl.constexpr = 0):
-    row = tl.program_id(0)
-    head = tl.program_id(1)
-    query_index = tl.arange(0, 16)
-    key_index = tl.arange(0, 32)
-    channel = tl.arange(0, BLOCK_DIM)
-    cell = tl.load(QuerySlot + row * 16 + query_index)
+    row = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1).to(tl.int64)
+    query_index = tl.arange(0, 16).to(tl.int64)
+    key_index = tl.arange(0, 32).to(tl.int64)
+    channel = tl.arange(0, BLOCK_DIM).to(tl.int64)
+    cell = tl.load(QuerySlot + row * 16 + query_index).to(tl.int64)
     queries = tl.load(Query + (cell[:, None] * HEADS + head) * HEAD_DIM + channel[None, :],
                       (cell[:, None] >= 0) & (channel[None, :] < HEAD_DIM), 0.)
     order = tl.load(Bounds + cell * 2, cell >= 0, -1)
@@ -26,7 +26,7 @@ def row_attention(Query, Key, Value, QuerySlot, KeySlot, Bounds, Counts, Output,
     for start in range(tl.cdiv(count, 32)):
         index = start * 32 + key_index
         offset = (row * history_stride + index) * 3
-        slot = tl.load(KeySlot + offset, index < count, 0)
+        slot = tl.load(KeySlot + offset, index < count, 0).to(tl.int64)
         begin = tl.load(KeySlot + offset + 1, index < count, 0)
         end = tl.load(KeySlot + offset + 2, index < count, 0)
         key_heads: tl.constexpr = KV_HEADS if KV_HEADS else HEADS

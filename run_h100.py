@@ -293,6 +293,9 @@ class Runner:
         self.inputs.mkdir(exist_ok=True)
         self.revisions = {model: model_revision(model, path) for model, path in paths.items()}
         self.lock = Lock()
+        self.stage3_lock = Lock()
+        self.stage3_batches = {}
+        self.stage3_locks = {}
         self.environment = dict(os.environ, PLANEFUSE_CPP_ROWPACK='1', OMP_NUM_THREADS='1',
                                 MKL_NUM_THREADS='1', TOKENIZERS_PARALLELISM='false')
         self.results = self.output / 'jobs.csv'
@@ -348,7 +351,7 @@ class Runner:
 
     def launch(self, gpu, stage, group, model, method, batch, sampler, tokens, entries, *, replay=False,
                online=False, repeat='main', ncu=False, cpp=True, oom_probe=False, arrival_window=None,
-               reference_length=False):
+               reference_length=False, budget_tokens=None):
         payload = ''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in entries)
         signature = hashlib.sha256(payload.encode()).hexdigest()
         job = dict(stage=stage, group=group, model=model, method=method, batch=batch, sampler=sampler,
@@ -356,6 +359,8 @@ class Runner:
                    path=self.paths[model], revision=self.revision(model), seed=SEED, gpu_uuid=gpu['uuid'],
                    input_hash=signature, code=self.code_id, ncu=ncu, cpp=cpp, oom_probe=oom_probe,
                    arrival_window=arrival_window, reference_length=reference_length, prefill_quantum=1 if online else 8)
+        if budget_tokens is not None and budget_tokens != tokens:
+            job['budget_tokens'] = budget_tokens
         key = hashlib.sha256(json.dumps(job, sort_keys=True).encode()).hexdigest()[:20]
         home = self.jobs / key
         home.mkdir(exist_ok=True)
@@ -730,12 +735,66 @@ class Runner:
                 self.launch(gpu, 2, group, model, method, batch, 'G', 256, arrivals, online=True,
                             repeat=f'reference-lambda-{rate:g}', reference_length=True)
 
+    def stage3_cache_key(self, gpu, model, context, tokens, method):
+        bucket = ((context + 511) // 512) * 512
+        return f'{gpu.get("mib", "")}|{model}|{bucket}|{tokens}|{method}'
+
+    def stage3_cached_batch(self, key, value=None):
+        lock = getattr(self, 'stage3_lock', None)
+        batches = getattr(self, 'stage3_batches', None)
+        if lock is None or batches is None:
+            return value
+        cache_path = self.output / 'stage3-batches.json' if hasattr(self, 'output') else None
+        with lock:
+            if not batches and cache_path is not None and cache_path.exists():
+                batches.update(json.loads(cache_path.read_text()))
+            if value is None:
+                return batches.get(key)
+            batches[key] = value
+            if cache_path is not None:
+                save_json(cache_path, batches)
+            return value
+
     def capacity(self, gpu, stage, group, model, method, tokens, sampler, entries, *, limit_to_requests=True,
                  online_policies=False):
         if self.args.dry_run:
             return (2,) if online_policies else min(2, len(entries)) if limit_to_requests else 2
         longest = max(entries, key=lambda row: len(row['token_ids']))
         context = len(longest['token_ids'])
+        if stage == 3:
+            cache_key = self.stage3_cache_key(gpu, model, context, tokens, method)
+            lock = getattr(self, 'stage3_lock', None)
+            locks = getattr(self, 'stage3_locks', None)
+            key_lock = None
+            if lock is not None and locks is not None:
+                with lock:
+                    key_lock = locks.setdefault(cache_key, Lock())
+            with (key_lock if key_lock is not None else Lock()):
+                cached = self.stage3_cached_batch(cache_key)
+                if cached is not None:
+                    return min(cached, len(entries)) if limit_to_requests else cached
+                probe_tokens = min(tokens, 8)
+                probe_group = f'{model}-s3cap-{((context + 511) // 512) * 512}x{tokens}'
+
+                def probe(batch):
+                    fixed = [dict(record, token_ids=longest['token_ids'])
+                             for record in self.tape(model, context, probe_tokens, batch)]
+                    return self.launch(gpu, stage, probe_group, model, method, batch, sampler, probe_tokens,
+                                       fixed, replay=True, repeat='capacity', budget_tokens=tokens)
+
+                maximum, good = discover(probe)
+                if not maximum:
+                    self.stage3_cached_batch(cache_key, 0)
+                    return 0
+                usable = min(maximum, len(entries))
+                if usable not in good:
+                    good[usable] = probe(usable)
+                eligible = {batch: row for batch, row in good.items() if batch <= usable and row['status'] == 'OK'}
+                clean = {batch: row for batch, row in eligible.items() if row['competition'] == 'CLEAN'}
+                best = max(clean or eligible, key=lambda batch: (eligible[batch]['decode_tok_s'], -batch))
+                selected = max(1, (best * 3) // 4) if best > 1 else best
+                self.stage3_cached_batch(cache_key, selected)
+                return min(selected, len(entries)) if limit_to_requests else selected
 
         def probe(batch):
             fixed = [dict(record, token_ids=longest['token_ids']) for record in self.tape(model, context, tokens, batch)]
@@ -753,13 +812,6 @@ class Runner:
             geometric = {1 << power for power in range(maximum.bit_length())}
             small_batches = set(range(1, min(4, maximum) + 1))
             return tuple(sorted({maximum, typical, max(1, typical // 2)} | geometric | small_batches))
-        if stage == 3 and maximum:
-            usable = min(maximum, len(entries))
-            if usable not in good:
-                good[usable] = probe(usable)
-            eligible = {batch: row for batch, row in good.items() if batch <= usable and row['status'] == 'OK'}
-            clean = {batch: row for batch, row in eligible.items() if row['competition'] == 'CLEAN'}
-            return max(clean or eligible, key=lambda batch: (eligible[batch]['decode_tok_s'], -batch))
         return min(maximum, len(entries)) if limit_to_requests else maximum
 
     def evaluate(self, gpu, model, dataset, context, sampler, shard=()):
@@ -782,7 +834,12 @@ class Runner:
         measured, blocked = {}, {}
         for method in quality_methods(model, dataset, sampler):
             batch = 1 if sampler == 'T1P07' else self.capacity(gpu, 3, group, model, method, tokens, sampler, entries)
-            result = self.generate_suite(gpu, group, model, method, batch or 1, sampler, tokens, entries)
+            used_batch = batch or 1
+            result = self.generate_suite(gpu, group, model, method, used_batch, sampler, tokens, entries)
+            if result['status'] == 'OK' and result.get('batch', used_batch) < used_batch and sampler != 'T1P07':
+                longest = max(entries, key=lambda row: len(row['token_ids']))
+                key = self.stage3_cache_key(gpu, model, len(longest['token_ids']), tokens, method)
+                self.stage3_cached_batch(key, result['batch'])
             if result['status'] == 'OOM':
                 blocked[method] = result
                 continue
