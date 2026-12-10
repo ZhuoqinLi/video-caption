@@ -493,7 +493,7 @@ class Runner:
             except RuntimeError as error:
                 issues.append(f'{method}: {error}')
                 continue
-            if good and not self.args.dry_run:
+            if good and not self.args.dry_run and getattr(self.args, 'profile', 'full') != 'icml-6h':
                 for batch in refinement_points(good, maximum, fields):
                     try:
                         row = run_batch(batch, 'refinement')
@@ -503,6 +503,14 @@ class Runner:
                         issues.append(f'{method} refinement B{batch}: {error}')
             if not self.args.dry_run:
                 good = {batch: row for batch, row in good.items() if row['competition'] == 'CLEAN'}
+            if getattr(self.args, 'profile', 'full') == 'icml-6h' and good:
+                def smooth(value):
+                    while value % 2 == 0:
+                        value //= 2
+                    return value in (1, 3)
+                smooth_good = {batch: row for batch, row in good.items() if smooth(batch)}
+                if smooth_good:
+                    good = smooth_good
             fastest = max(good, key=lambda batch: good[batch]['decode_tok_s']) if good else 0
             result[method] = (maximum, fastest, good)
             self.emit(self.summary, dict(stage=stage, group=group, model=model, gpu_uuid=gpu['uuid'], metric='max_b_dry_lower_bound' if self.args.dry_run else 'max_b',
@@ -799,13 +807,16 @@ class Runner:
                 if not maximum:
                     self.stage3_cached_batch(cache_key, 0)
                     return 0
-                selected = max(1, (maximum * 3) // 4) if maximum > 1 else maximum
+                selected = max(1, (maximum * 4) // 5) if maximum > 2 else maximum
                 self.stage3_cached_batch(cache_key, selected)
                 return min(selected, len(entries)) if limit_to_requests else selected
 
+        probe_tokens = min(tokens, 32) if stage == 2 and getattr(self.args, 'profile', 'full') == 'icml-6h' else tokens
+
         def probe(batch):
-            fixed = [dict(record, token_ids=longest['token_ids']) for record in self.tape(model, context, tokens, batch)]
-            return self.launch(gpu, stage, group, model, method, batch, sampler, tokens, fixed, replay=True, repeat='capacity')
+            fixed = [dict(record, token_ids=longest['token_ids']) for record in self.tape(model, context, probe_tokens, batch)]
+            kwargs = {'budget_tokens': tokens} if probe_tokens != tokens else {}
+            return self.launch(gpu, stage, group, model, method, batch, sampler, probe_tokens, fixed, replay=True, repeat='capacity', **kwargs)
 
         maximum, good = discover(probe)
         if stage == 5:
@@ -817,7 +828,7 @@ class Runner:
                 return ()
             typical = max(clean, key=lambda batch: clean[batch]['decode_tok_s'])
             if getattr(self.args, 'profile', 'full') == 'icml-6h':
-                return tuple(sorted({1, max(1, typical // 2), typical, maximum}))
+                return tuple(sorted({1, max(1, maximum // 2), typical, maximum}))
             geometric = {1 << power for power in range(maximum.bit_length())}
             small_batches = set(range(1, min(4, maximum) + 1))
             return tuple(sorted({maximum, typical, max(1, typical // 2)} | geometric | small_batches))

@@ -668,6 +668,11 @@ class HarnessTests(unittest.TestCase):
         self.assertTrue(any(row['dataset'] == 'longbench' and row['turns_per_method'] == 210 for row in plan['quality_panels']))
         self.assertTrue(any(row['dataset'] == 'gsm8k' and row['turns_per_method'] == 1319 for row in plan['quality_panels']))
         self.assertTrue(any(row['dataset'] == 'math500' and row['turns_per_method'] == 500 for row in plan['quality_panels']))
+        self.assertTrue(any(row['group'] == 'huginn-t32-4096x384-S07'
+                            and ('native-pack', 'fused', 'best-tested-throughput') in row['protocols']
+                            and ('native-pack', 'fused', 'matched-b1') in row['protocols']
+                            and ('native-pack', 'fused', 'same-batch-scaling') in row['protocols']
+                            for row in plan['replay_panels']))
 
 
 if __name__ == '__main__':
