@@ -172,7 +172,7 @@ def cuda_devices(selected):
     return [rows[index] for index in selected]
 
 
-def discover(probe):
+def discover(probe, tolerance=1):
     success, boundary = 0, 1
     good = {}
 
@@ -187,7 +187,7 @@ def discover(probe):
 
     while attempt(boundary):
         success, boundary = boundary, boundary * 2
-    while boundary - success > 1:
+    while boundary - success > tolerance:
         middle = (success + boundary) // 2
         if attempt(middle):
             success = middle
@@ -478,11 +478,16 @@ class Runner:
         result = {}
         cohort_slo = stage == 1 and context in (4096, 8192) and tokens == 384
         fields = ('decode_tok_s', 'e2e_tok_s', *(SLO_FIELDS if cohort_slo else ()))
+        profile = getattr(self.args, 'profile', 'full')
+        probe_tokens = min(tokens, 16) if profile == 'icml-6h' and not self.args.dry_run else tokens
         issues = []
         for method in methods:
             def run_batch(batch, repeat='capacity'):
-                entries = self.tape(model, context, tokens, batch, source=source)
-                return self.launch(gpu, stage, group, model, method, batch, sampler, tokens, entries, replay=True, repeat=repeat)
+                step_tokens = probe_tokens if repeat == 'capacity' else tokens
+                entries = self.tape(model, context, step_tokens, batch, source=source)
+                kwargs = {'budget_tokens': tokens} if step_tokens != tokens else {}
+                return self.launch(gpu, stage, group, model, method, batch, sampler, step_tokens, entries,
+                                   replay=True, repeat=repeat, **kwargs)
 
             try:
                 if self.args.dry_run:
@@ -805,7 +810,8 @@ class Runner:
                     return self.launch(gpu, stage, probe_group, model, method, batch, sampler, probe_tokens,
                                        fixed, replay=True, repeat='capacity', budget_tokens=tokens)
 
-                maximum, good = discover(probe)
+                tolerance = 4 if getattr(self.args, 'profile', 'full') == 'icml-6h' else 1
+                maximum, good = discover(probe) if tolerance == 1 else discover(probe, tolerance=tolerance)
                 if not maximum:
                     self.stage3_cached_batch(cache_key, 0)
                     return 0
@@ -813,14 +819,16 @@ class Runner:
                 self.stage3_cached_batch(cache_key, selected)
                 return min(selected, len(entries)) if limit_to_requests else selected
 
-        probe_tokens = min(tokens, 32) if stage == 2 and getattr(self.args, 'profile', 'full') == 'icml-6h' else tokens
+        profile = getattr(self.args, 'profile', 'full')
+        probe_tokens = (min(tokens, 8) if stage == 2 else min(tokens, 16)) if profile == 'icml-6h' else tokens
+        tolerance = 4 if stage == 2 and profile == 'icml-6h' else 1
 
         def probe(batch):
             fixed = [dict(record, token_ids=longest['token_ids']) for record in self.tape(model, context, probe_tokens, batch)]
             kwargs = {'budget_tokens': tokens} if probe_tokens != tokens else {}
             return self.launch(gpu, stage, group, model, method, batch, sampler, probe_tokens, fixed, replay=True, repeat='capacity', **kwargs)
 
-        maximum, good = discover(probe)
+        maximum, good = discover(probe) if tolerance == 1 else discover(probe, tolerance=tolerance)
         if stage == 5:
             self.emit(self.summary, dict(stage=5, group=group, model=model, gpu_uuid=gpu['uuid'],
                                          metric='max_b', method=method, value=maximum, notes='Counter capacity'))
