@@ -172,8 +172,8 @@ def cuda_devices(selected):
     return [rows[index] for index in selected]
 
 
-def discover(probe, tolerance=1):
-    success, boundary = 0, 1
+def discover(probe, tolerance=1, refine=True, start=1):
+    success, boundary = 0, max(1, start)
     good = {}
 
     def attempt(batch):
@@ -185,8 +185,15 @@ def discover(probe, tolerance=1):
             return False
         raise RuntimeError(f'B{batch} is not a capacity observation: {row["status"]}/{row.get("competition")}')
 
+    if boundary > 1:
+        if attempt(boundary):
+            success, boundary = boundary, boundary * 2
+        else:
+            boundary = 1
     while attempt(boundary):
         success, boundary = boundary, boundary * 2
+    if not refine:
+        return success, good
     while boundary - success > tolerance:
         middle = (success + boundary) // 2
         if attempt(middle):
@@ -493,6 +500,24 @@ class Runner:
                 if self.args.dry_run:
                     good = {batch: row for batch in (1, 2) if (row := run_batch(batch))['status'] == 'OK'}
                     maximum = max(good, default=0)
+                elif profile == 'icml-6h':
+                    donor = ('fused' if method in ('unfused', 'narrow2', 'mid2') else
+                             'native-fill' if method == 'native-pack' else None)
+                    if donor and donor in result and result[donor][0] > 0:
+                        batch = result[donor][0]
+                        good = {}
+                        while batch >= 1:
+                            row = run_batch(batch)
+                            if row['status'] == 'OK' and row.get('competition') == 'CLEAN':
+                                good[batch] = row
+                                break
+                            if row['status'] != 'OOM':
+                                raise RuntimeError(f'B{batch} is not a capacity observation: {row["status"]}/{row.get("competition")}')
+                            batch //= 2
+                        maximum = max(good, default=0)
+                    else:
+                        start = result['fused'][0] if method == 'narrow1' and 'fused' in result and result['fused'][0] > 0 else 1
+                        maximum, good = discover(run_batch, refine=False, start=start)
                 else:
                     maximum, good = discover(run_batch)
             except RuntimeError as error:
@@ -810,8 +835,8 @@ class Runner:
                     return self.launch(gpu, stage, probe_group, model, method, batch, sampler, probe_tokens,
                                        fixed, replay=True, repeat='capacity', budget_tokens=tokens)
 
-                tolerance = 4 if getattr(self.args, 'profile', 'full') == 'icml-6h' else 1
-                maximum, good = discover(probe) if tolerance == 1 else discover(probe, tolerance=tolerance)
+                is_fast = getattr(self.args, 'profile', 'full') == 'icml-6h'
+                maximum, good = discover(probe, refine=False) if is_fast else discover(probe)
                 if not maximum:
                     self.stage3_cached_batch(cache_key, 0)
                     return 0
@@ -821,14 +846,13 @@ class Runner:
 
         profile = getattr(self.args, 'profile', 'full')
         probe_tokens = (min(tokens, 8) if stage == 2 else min(tokens, 16)) if profile == 'icml-6h' else tokens
-        tolerance = 4 if stage == 2 and profile == 'icml-6h' else 1
 
         def probe(batch):
             fixed = [dict(record, token_ids=longest['token_ids']) for record in self.tape(model, context, probe_tokens, batch)]
             kwargs = {'budget_tokens': tokens} if probe_tokens != tokens else {}
             return self.launch(gpu, stage, group, model, method, batch, sampler, probe_tokens, fixed, replay=True, repeat='capacity', **kwargs)
 
-        maximum, good = discover(probe) if tolerance == 1 else discover(probe, tolerance=tolerance)
+        maximum, good = discover(probe, refine=False) if profile == 'icml-6h' else discover(probe)
         if stage == 5:
             self.emit(self.summary, dict(stage=5, group=group, model=model, gpu_uuid=gpu['uuid'],
                                          metric='max_b', method=method, value=maximum, notes='Counter capacity'))
