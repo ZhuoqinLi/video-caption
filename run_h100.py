@@ -505,6 +505,8 @@ class Runner:
                 good = {batch: row for batch, row in good.items() if row['competition'] == 'CLEAN'}
             if getattr(self.args, 'profile', 'full') == 'icml-6h' and good:
                 def smooth(value):
+                    if value % 4 == 0:
+                        return True
                     while value % 2 == 0:
                         value //= 2
                     return value in (1, 3)
@@ -828,7 +830,7 @@ class Runner:
                 return ()
             typical = max(clean, key=lambda batch: clean[batch]['decode_tok_s'])
             if getattr(self.args, 'profile', 'full') == 'icml-6h':
-                return tuple(sorted({1, maximum}))
+                return tuple(sorted({1, max(1, maximum // 2), maximum}))
             geometric = {1 << power for power in range(maximum.bit_length())}
             small_batches = set(range(1, min(4, maximum) + 1))
             return tuple(sorted({maximum, typical, max(1, typical // 2)} | geometric | small_batches))
