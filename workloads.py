@@ -278,11 +278,17 @@ def ruler_task(path, revision, assets, context, task, num_samples=500):
             else:
                 from huggingface_hub import snapshot_download
 
-                token_path = snapshot_download(path, revision=revision, allow_patterns=['*.json', '*.model', '*.txt', '*.py'])
+                try:
+                    token_path = snapshot_download(path, revision=revision, local_files_only=True,
+                                                   allow_patterns=['*.json', '*.model', '*.txt', '*.py'])
+                except Exception:
+                    token_path = snapshot_download(path, revision=revision,
+                                                   allow_patterns=['*.json', '*.model', '*.txt', '*.py'])
             scripts = root / 'RULER/scripts'
             subprocess.run([sys.executable, 'data/prepare.py', '--save_dir', str(target), '--benchmark', 'synthetic',
                             '--task', task, '--tokenizer_path', token_path, '--tokenizer_type', 'hf',
                             '--max_seq_length', str(context), '--model_template_type', 'base', '--num_samples', str(num_samples)],
-                           cwd=scripts, check=True, env=dict(os.environ, TOKENIZERS_PARALLELISM='false'))
+                           cwd=scripts, check=True, env=dict(os.environ, TOKENIZERS_PARALLELISM='false',
+                                                             HF_HUB_OFFLINE='1', TQDM_DISABLE='1'))
             rows = read_jsonl(data)
         return rows[:num_samples]

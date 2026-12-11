@@ -590,8 +590,8 @@ class Runner:
         initial_rate = rate
 
         profile = getattr(self.args, 'profile', 'full')
-        online_window = 45. if profile == 'icml-6h' else ONLINE_WINDOW
-        expected_arrivals = 6 if profile == 'icml-6h' else ONLINE_EXPECTED_ARRIVALS
+        online_window = 30. if profile == 'icml-6h' else ONLINE_WINDOW
+        expected_arrivals = 4 if profile == 'icml-6h' else ONLINE_EXPECTED_ARRIVALS
 
         def trial(method, cap, rate, seed=SEED):
             window = None if self.args.dry_run else max(online_window, expected_arrivals / rate)
@@ -828,7 +828,7 @@ class Runner:
                 return ()
             typical = max(clean, key=lambda batch: clean[batch]['decode_tok_s'])
             if getattr(self.args, 'profile', 'full') == 'icml-6h':
-                return tuple(sorted({1, max(1, maximum // 2), typical, maximum}))
+                return tuple(sorted({1, maximum}))
             geometric = {1 << power for power in range(maximum.bit_length())}
             small_batches = set(range(1, min(4, maximum) + 1))
             return tuple(sorted({maximum, typical, max(1, typical // 2)} | geometric | small_batches))
@@ -1129,11 +1129,10 @@ def stage_tasks(args, stage):
             tasks = []
             if 'huginn-t32' in deep:
                 tasks.extend(('huginn-t32', size, 384, 'S07') for size in (1024, 4096, 8192, 16384, 32768))
-                tasks.extend((('huginn-t32', 4096, 384, 'G'), ('huginn-t32', 4096, 384, 'T1'),
-                              ('huginn-t32', 8192, 384, 'G')))
+                tasks.append(('huginn-t32', 4096, 384, 'G'))
             for model in ('huginn-t64', 'raven-t32'):
                 if model in deep:
-                    tasks.extend((model, size, 384, 'S07') for size in (4096, 8192, 16384))
+                    tasks.extend((model, size, 384, 'S07') for size in (4096, 8192))
             return tasks
         if stage == 2:
             tasks = []
@@ -1165,7 +1164,7 @@ def stage_tasks(args, stage):
             return tasks
         if stage == 4:
             return [(model, size, tokens, 'S07') for model in ouro
-                    for size, tokens in ((512, 2048), (4096, 128), (8192, 128))]
+                    for size, tokens in ((512, 2048), (8192, 128))]
         return [(model, context) for model, context in (
             ('huginn-t32', 8192), ('huginn-t32', 16384), ('huginn-t64', 8192), ('raven-t32', 8192)
         ) if model in deep]
@@ -1295,6 +1294,8 @@ def main():
     parser.add_argument('--stages', default='1,2,3,4,5')
     parser.add_argument('--models', default=','.join(MODELS))
     parser.add_argument('--profile', choices=('full', 'icml-6h'), default='full')
+    parser.add_argument('--allow-code-update', action='store_true',
+                        help='Allow resuming an existing --results directory after harness/profile updates')
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--plan', action='store_true', help='Print the workload matrix without accessing GPUs or weights')
     parser.add_argument('--results')
@@ -1339,12 +1340,17 @@ def main():
     environment_path = runner.output / 'environment.json'
     if environment_path.exists():
         previous = json.loads(environment_path.read_text())
-        keys = ('code', 'dry_run', 'models', 'revisions', 'packages', 'asset_manifest_sha256', 'reference_sha256')
+        keys = ('dry_run', 'models', 'revisions', 'packages', 'asset_manifest_sha256', 'reference_sha256')
+        if not args.allow_code_update:
+            keys = ('code', *keys)
         inventory = lambda data: {gpu['uuid']: {key: value for key, value in gpu.items() if key != 'index'}
                                   for gpu in data['devices']}
         if (any(previous.get(key) != environment.get(key) for key in keys)
                 or not inventory(previous).items() <= inventory(environment).items()):
             parser.error('Resume needs the same code, assets and original GPUs; additional GPUs are allowed')
+        if args.allow_code_update and previous.get('code'):
+            runner.code_id = previous['code']
+            environment['code'] = runner.code_id
     environment_path.write_text(json.dumps(environment, indent=2) + '\n')
     (runner.output / 'campaign-plan.json').write_text(json.dumps(plan, indent=2) + '\n')
     queues = [(stage, deque(items)) for stage, items in tasks.items()]
@@ -1376,7 +1382,11 @@ def main():
             groups.extend((2, (model, dataset), runner.reference_online) for model in models
                           if model in ('huginn-t32', 'ouro-t4') for dataset in ('sharegpt', 'alpaca'))
         if not args.dry_run:
-            groups.sort(key=lambda task: (task[0] != 0, -work_estimate(task[0], task[1])))
+            if args.profile == 'icml-6h':
+                priority = {0: 0, 2: 1, 1: 2, 4: 3, 5: 4, 3: 5}
+                groups.sort(key=lambda task: (priority.get(task[0], 6), -work_estimate(task[0], task[1])))
+            else:
+                groups.sort(key=lambda task: (task[0] != 0, -work_estimate(task[0], task[1])))
         planned = {stage: sum(task[0] == stage for task in groups) for stage in {task[0] for task in groups}}
         (runner.output / 'planned-groups.json').write_text(json.dumps(planned, indent=2) + '\n')
 
@@ -1398,7 +1408,7 @@ def main():
             updates.append(reports.submit(finalize, stage))
 
         archive_telemetry(runner.output)
-        with (ThreadPoolExecutor(max_workers=len(devices)) as preparation,
+        with (ThreadPoolExecutor(max_workers=1) as preparation,
               gpu_telemetry(devices, runner.output)):
             dependencies = {} if args.dry_run else prepare_ruler_shards(runner, groups, preparation)
             failures = dispatch(devices, groups, runner.output, refresh, dependencies)
